@@ -1,0 +1,233 @@
+{{- if .Values.operator.enabled }}
+{{- $ns := .Values.operator.watchNamespace | default .Release.Namespace }}
+{{- if and (ne .Values.operator.scope "namespace") (ne .Values.operator.scope "cluster") }}
+{{- fail "operator.scope must be namespace or cluster" }}
+{{- end }}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.kubeApi.cidr) }}
+{{- fail "networkPolicy.kubeApi.cidr must be set when the operator and networkPolicy are both enabled: default-deny would block the operator from the Kubernetes API" }}
+{{- end }}
+# The Tenant operator. Unlike the other components it NEEDS its service account token (it talks to the Kubernetes
+# API), so automountServiceAccountToken is true here and only here; its permissions are the Role/ClusterRole below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+---
+{{- $kind := ternary "ClusterRole" "Role" (eq .Values.operator.scope "cluster") }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $kind }}
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  {{- if eq .Values.operator.scope "namespace" }}
+  namespace: {{ $ns }}
+  {{- end }}
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: [jobscheduler.dev]
+    resources: [tenants]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [jobscheduler.dev]
+    resources: [tenants/status]
+    verbs: [get, update, patch]
+  # Removing the finalizer is an update of this subresource when the OwnerReferencesPermissionEnforcement admission plugin is on.
+  - apiGroups: [jobscheduler.dev]
+    resources: [tenants/finalizers]
+    verbs: [update]
+  # Secrets: exactly what the controller does (read one, create one, delete one it created). No list, no watch.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  # Events the controller records about a Tenant (the events.k8s.io API; the core API's events are the old path).
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $kind }}Binding
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  {{- if eq .Values.operator.scope "namespace" }}
+  namespace: {{ $ns }}
+  {{- end }}
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ $kind }}
+  name: {{ include "js.fullname" . }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "js.fullname" . }}-operator
+    namespace: {{ .Release.Namespace }}
+---
+# Leader election Lease: always in the release namespace, whatever the scope.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "js.fullname" . }}-operator-leader
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "js.fullname" . }}-operator-leader
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "js.fullname" . }}-operator-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "js.fullname" . }}-operator
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+spec:
+  replicas: {{ .Values.operator.replicas }}
+  selector:
+    matchLabels: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "js.fullname" . }}-operator
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: operator
+          image: {{ include "js.image" (dict "ctx" . "app" "operator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- include "js.containerSecurity" . | nindent 12 }}
+          args:
+            - --leader-elect=true
+            - --leader-election-namespace={{ .Release.Namespace }}
+            - --metrics-bind-address=:{{ .Values.operator.metricsPort }}
+            - --health-probe-bind-address=:{{ .Values.operator.probePort }}
+            - --resync={{ .Values.operator.resync }}
+            - --db-max-conns={{ .Values.operator.maxConns }}
+            {{- if eq .Values.operator.scope "namespace" }}
+            - --watch-namespace={{ $ns }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.operator.metricsPort }}
+            - name: probes
+              containerPort: {{ .Values.operator.probePort }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "js.secretName" . }}
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet: {path: /healthz, port: probes}
+            periodSeconds: 10
+          # Ready means the database answers: a pod that cannot provision must not look healthy to a rollout.
+          readinessProbe:
+            httpGet: {path: /readyz, port: probes}
+            periodSeconds: 5
+          resources: {{- toYaml .Values.operator.resources | nindent 12 }}
+---
+# Headless Service for the metrics port (what a ServiceMonitor selects).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  labels: {{- include "js.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+spec:
+  clusterIP: None
+  selector: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.operator.metricsPort }}
+{{- if .Values.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "js.fullname" . }}-operator
+  labels:
+    {{- include "js.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# The operator's own egress (the shared default-deny and the shared egress policy also select it): the Kubernetes API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "js.fullname" . }}-operator-egress
+  labels: {{- include "js.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.kubeApi.cidr }}
+      ports:
+        {{- range .Values.networkPolicy.kubeApi.ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+---
+# Prometheus may scrape the operator's metrics.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "js.fullname" . }}-operator-metrics-ingress
+  labels: {{- include "js.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "js.selector" (dict "ctx" . "component" "operator") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {{- toYaml .Values.networkPolicy.monitoringNamespaceLabels | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.operator.metricsPort }}}
+{{- end }}
+{{- end }}
