@@ -1,0 +1,8 @@
+/bin/
+/.dev/
+coverage.out
+*.test
+.env
+
+# Private study notes (not for git)
+/private/
