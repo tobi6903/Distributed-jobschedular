@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1.7
+#
+# The Tenant operator image. It has its own Dockerfile because the operator is a separate Go module (operator/go.mod)
+# that reuses the scheduler's store through a `replace` to the repository root, so the build context must be the
+# repository root and both modules' dependencies are downloaded:
+#   docker build -f deploy/docker/Dockerfile.operator -t jobscheduler/operator .
+# Same runtime as the other images: static binary on distroless, non-root.
+ARG GO_VERSION=1.27
+
+FROM golang:${GO_VERSION}-bookworm AS build
+WORKDIR /src
+# Module files first, so the dependency layers are cached until a go.mod changes.
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+WORKDIR /src/operator
+COPY operator/go.mod operator/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+WORKDIR /src
+COPY . .
+WORKDIR /src/operator
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/operator
+
+FROM gcr.io/distroless/static-debian12:nonroot
+LABEL org.opencontainers.image.title="jobscheduler-operator" \
+      org.opencontainers.image.source="https://github.com/tobi6903/Distributed-jobschedular"
+COPY --from=build /out/app /app
+USER 65532:65532
+ENTRYPOINT ["/app"]

@@ -1,0 +1,139 @@
+# Full run on kind with KEDA, the API autoscaler and default-deny NetworkPolicies ON (networkPolicy.kubeApi.cidr set), after the rotation grace period was added. 95 checks, 0 failed.
+# Section 5b times the grace period from the database's own timestamps: the old key was revoked 41 s after its replacement was registered, with a 40 s window.
+== 0. Install the operator into the running release
+I1122 18:32:28.453341 1018978 warnings.go:107] "Warning: PollingInterval is configured but is not relevant for scaling. It only affects scaling when minReplicaCount = 0, idleReplicaCount is set, or useCachedMetrics is enabled, but it still controls how often KEDA refreshes the ScaledObject status conditions and events"
+customresourcedefinition.apiextensions.k8s.io/tenants.jobscheduler.dev
+  PASS  Tenant CRD is established
+  PASS  both operator replicas are ready (readiness means the database answers)
+  PASS  one replica holds the leader Lease
+  PASS  API reachable through the Service
+== 1. The CRD itself rejects bad specs (admission, before any controller runs)
+  PASS  burst without a rate
+  PASS  a rule that limits nothing
+  PASS  max_running of zero
+  PASS  an invalid tenant id
+  PASS  an unknown deletion policy
+  PASS  a negative rotation grace period
+  PASS  a rotation grace period over 7 days
+  PASS  a tenantId cannot be changed once set
+  PASS  none of the rejected specs reached the cluster
+== 2. A Tenant becomes a working API key and queue limits
+  PASS  Tenant becomes Ready
+  PASS  its Secret exists, labelled with the Tenant's UID
+  PASS  the key has the scheduler's format
+  PASS  exactly one active key is registered for the tenant, named after the Tenant
+  PASS  the limits are in the database (500m became 0.5/s, burst defaulted to 1)
+  PASS  status reports the effective tenant id and 2 limits
+  PASS  the controller recorded events about the Tenant (so its events RBAC works)
+  PASS  THE KEY WORKS: a job submitted with it is accepted
+  PASS  and the job belongs to the tenant the operator provisioned
+  PASS  a made-up key is refused
+== 3. Drift made behind the operator's back is undone (resync 15s)
+  PASS  an edited limit is restored
+  PASS  a limit added by hand is removed (the operator owns ALL of the tenant's rules)
+== 4. Editing the spec takes effect at once
+  PASS  the new value is applied and the dropped rule deleted
+  PASS  status follows (1 limit)
+== 5. Deleting the Secret rotates the key
+  PASS  a new Secret appears
+  PASS  with a different key
+  PASS  the new key works
+  PASS  the old key stopped working
+  PASS  still exactly one active key
+  PASS  the Tenant is Ready again
+== 5b. Rotation with a grace period: the old key keeps working, then stops on time
+  PASS  the Tenant becomes Ready
+  PASS  its key works
+  PASS  a new Secret appears
+  PASS  with a different key
+  PASS  the new key works
+  PASS  THE OLD KEY STILL WORKS inside the grace period
+  PASS  two keys are active
+  PASS  status.retiringKeys says one key is on its way out
+  PASS  an event announced the grace period
+  PASS  THE OLD KEY IS REVOKED when its window ends
+  PASS  it was not revoked early (41s after its replacement was registered, grace 40s)
+  PASS  it was revoked promptly, not a resync later (41s; the resync is 15s)
+  PASS  the new key still works
+  PASS  one key is active again
+  PASS  status.retiringKeys is back to 0
+  PASS  a second rotation, triggered by touching the Tenant, produces a third key within 10s (well under the 15s resync)
+  PASS  the previous key works again alongside it (inside its own window)
+  PASS  deleting the Tenant revokes the key that was still inside its window
+  PASS  and the current one
+  PASS  no key of the tenant remains active
+== 6. Two Tenants cannot share a tenant id
+  PASS  the newer one is refused
+  PASS  it created no Secret
+  PASS  the owner is untouched: still Ready
+  PASS  the owner's key still works
+  PASS  the loser's limits were never applied
+  PASS  deleting the loser does not revoke the owner's key
+  PASS  nor change its limits
+== 7. A foreign Secret is never adopted, a hand-revoked key is never revived
+  PASS  a pre-existing Secret that the Tenant did not create is refused
+  PASS  its content was not touched
+  PASS  and nothing was registered for it
+  PASS  a key revoked by hand is reported (within the resync)
+  PASS  and stays revoked: the operator does not revive it
+== 8. deletionPolicy: Retain leaves the scheduler's data and the Secret alone
+  PASS  keeper is Ready
+  PASS  the Tenant is gone
+  PASS  its key still works
+  PASS  its Secret survived
+  PASS  its limit survived
+== 9. The standby takes over when the leader's process dies
+  PASS  a Tenant created while there was no leader is provisioned
+        (leader js-jobscheduler-operator-79c66cdc56-dbltl killed; the new Tenant was Ready after 21s)
+  PASS  its key works
+  PASS  a different process holds the Lease now (identity changed)
+  PASS  the operator is back to 2 ready replicas
+== 10. A delete that happens while the operator is down is not forgotten (finalizer)
+  PASS  the Tenant is held by its finalizer, not forgotten
+  PASS  nothing was cleaned up while nobody was watching (honest state)
+  PASS  the operator comes back and finishes the delete
+  PASS  the tenant's key is revoked
+  PASS  its limits are gone
+  PASS  its Secret is gone
+  PASS  no active key remains
+  PASS  the other tenants were not touched
+== 11. A database outage in the middle of provisioning loses no key
+  PASS  operator is ready again before the outage
+  PASS  the Tenant reports the failure instead of pretending
+  PASS  the Secret already exists: it is written BEFORE the database registration
+  PASS  once the database is back the Tenant becomes Ready (retry with backoff)
+  PASS  with the SAME key that was in the Secret during the outage
+  PASS  and that key works
+  PASS  exactly one key was registered (no second one minted)
+== 11b. The metric the TenantReconcileErrors alert is built on exists
+  PASS  the operator's metrics Service exists (what a ServiceMonitor selects)
+  PASS  the leader exports controller_runtime_reconcile_errors_total for the tenant controller (read from the monitoring namespace)
+  PASS  NetworkPolicy is on: the same read from the default namespace is BLOCKED
+== 12. Cleanup
+  PASS  no Tenant is left
+  PASS  no operator-registered key is still active
+  PASS  no operator pod is crash-looping
+OPERATOR VERIFY PASSED
+
+real	4m1.535s
+user	0m22.835s
+sys	0m17.959s
+
+# Mutation run, same script at an earlier revision (70 checks): an operator image that never revokes superseded keys and never deprovisions on delete.
+# Result: the checks below FAILED and nothing else did.
+  FAIL  the old key stopped working
+  FAIL  still exactly one active key
+  FAIL  the tenant's key is revoked
+  FAIL  its limits are gone
+  FAIL  no active key remains
+  FAIL  no operator-registered key is still active
+OPERATOR VERIFY FAILED
+
+# Mutation run for the rotation grace period (this revision, 95 checks): an operator image that compiles but ignores spec.rotationGracePeriod (passes grace 0 to RetireSupersededKeys).
+# Result: the checks below FAILED, all in section 5b, and nothing else did (90 passed).
+  FAIL  THE OLD KEY STILL WORKS inside the grace period
+  FAIL  two keys are active
+  FAIL  status.retiringKeys says one key is on its way out
+  FAIL  it was not revoked early (0s after its replacement was registered, grace 40s)
+  FAIL  the previous key works again alongside it (inside its own window)
+OPERATOR VERIFY FAILED

@@ -1,0 +1,241 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: tenants.jobscheduler.dev
+spec:
+  group: jobscheduler.dev
+  names:
+    kind: Tenant
+    listKind: TenantList
+    plural: tenants
+    shortNames:
+    - jstenant
+    singular: tenant
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.tenantId
+      name: Tenant
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.appliedLimits
+      name: Limits
+      type: integer
+    - jsonPath: .status.keySecretName
+      name: Secret
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: 'Tenant provisions one tenant of the job scheduler: an API key
+          (delivered as a Secret) and its queue limits.'
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: TenantSpec is the desired state of one scheduler tenant.
+            properties:
+              deletionPolicy:
+                default: Revoke
+                description: DeletionPolicy defaults to Revoke.
+                enum:
+                - Revoke
+                - Retain
+                type: string
+              keySecretName:
+                description: |-
+                  KeySecretName is the Secret (in this namespace) that receives the tenant's API key under the data key "apiKey".
+                  Defaults to <metadata.name>-api-key. Delete the Secret to rotate the key.
+                maxLength: 253
+                type: string
+              limits:
+                description: |-
+                  Limits are the tenant's per-queue rules. The operator owns ALL of the tenant's rules: one added by hand with
+                  jobctl is removed at the next reconcile.
+                items:
+                  description: |-
+                    QueueLimit is the rule for this tenant on one queue; it maps to one row of the scheduler's queue_limits table.
+                    A field left out means "not limited" on that dimension.
+                  properties:
+                    burst:
+                      description: Burst is the token bucket size. Defaults to ceil(ratePerSecond).
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    maxBacklog:
+                      description: MaxBacklog makes the API answer 429 once this many
+                        of the tenant's jobs are waiting on the queue.
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    maxRunning:
+                      description: MaxRunning caps how many of this tenant's jobs
+                        run at once on the queue.
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    queue:
+                      description: Queue the rule applies to.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    ratePerSecond:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: 'RatePerSecond is the dispatch rate (token bucket
+                        refill), as a Kubernetes quantity so fractions work: "50",
+                        "500m".'
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                  required:
+                  - queue
+                  type: object
+                  x-kubernetes-validations:
+                  - message: set at least one of maxRunning, ratePerSecond, maxBacklog
+                    rule: has(self.maxRunning) || has(self.ratePerSecond) || has(self.maxBacklog)
+                  - message: burst needs ratePerSecond
+                    rule: '!has(self.burst) || has(self.ratePerSecond)'
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - queue
+                x-kubernetes-list-type: map
+              rotationGracePeriod:
+                description: |-
+                  RotationGracePeriod keeps the previous API key working this long after a rotation (the Secret was deleted and a
+                  new key minted), so consumers that still hold the old key have time to pick up the new one. Each old key gets
+                  the period counted from the moment its replacement was registered. Omitted or 0: the old key is revoked in the
+                  same reconcile (no overlap). At most 168h (7 days): a leaked key is valid until its window ends.
+                  Note the old plaintext is gone from the cluster once the Secret is deleted; only a consumer that already has it
+                  (an env var read at start, a cached copy) benefits.
+                maxLength: 32
+                type: string
+                x-kubernetes-validations:
+                - message: rotationGracePeriod must be between 0s and 168h
+                  rule: duration(self) >= duration('0s') && duration(self) <= duration('168h')
+              tenantId:
+                description: |-
+                  TenantID is the id the scheduler knows this tenant by (the tenant_id on its jobs). Defaults to metadata.name.
+                  It cannot change: renaming would orphan the tenant's jobs and keys.
+                maxLength: 63
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+                x-kubernetes-validations:
+                - message: tenantId is immutable
+                  rule: self == oldSelf
+            type: object
+          status:
+            description: TenantStatus is what the operator observed.
+            properties:
+              appliedLimits:
+                description: AppliedLimits is how many limit rules the scheduler holds
+                  for the tenant.
+                format: int32
+                type: integer
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              keySecretName:
+                description: KeySecretName is the Secret holding the API key.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the spec generation the conditions
+                  describe.
+                format: int64
+                type: integer
+              retiringKeys:
+                description: RetiringKeys is how many superseded API keys still work
+                  because their rotationGracePeriod has not run out.
+                format: int32
+                type: integer
+              tenantId:
+                description: TenantID is the effective tenant id (spec.tenantId, or
+                  the name).
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

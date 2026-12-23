@@ -1,0 +1,15 @@
+config,round,us_per_Complete,us_per_job_batch25
+trigger_on,1,334.9,76.28
+trigger_off,1,539.8,105.3
+trigger_on,2,578.4,107.0
+trigger_off,2,1412,255.9
+trigger_on,3,1390,240.6
+trigger_off,3,1107,157.6
+trigger_on,4,724.1,68.44
+trigger_off,4,1092,309.4
+trigger_on,5,990.0,81.97
+trigger_off,5,2041,197.9
+trigger_on,6,1754,81.90
+trigger_off,6,951.0,109.4
+trigger_on,7,973.9,129.7
+trigger_off,7,708.2,186.6

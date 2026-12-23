@@ -1,0 +1,88 @@
+# make chaos-docker with webhook events (scripts/chaos-docker.sh). Three runs, copied from the terminal output.
+# The post-run queries (attempts per event, event latency created_at -> finished_at) were run by hand against the same database.
+
+## Run 1: first relay Run loop (slept a full poll interval when every delivery slot was busy), sink answers at once
+=== chaos report ===
+containers SIGKILLed: 9
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 48
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 40
+cron slots fired: 38   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4400,"distinct":4400,"duplicates":0,"bad_signatures":0,"malformed":0,"injected_failures":0}
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4400
+latency median 00:01:01.81  max 00:01:51.07   (delivered rows per 10 s: 288 to 320 = about 16 events/s per relay)
+
+## Run 2: fixed Run loop, sink answers at once
+=== chaos report ===
+containers SIGKILLed: 9
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 60
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 20
+cron slots fired: 38   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4400,"distinct":4400,"duplicates":0,"bad_signatures":0,"malformed":0,"injected_failures":0}
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4400
+latency median/p95/max 00:00:00.51 / 00:00:00.99 / 00:00:01.09
+
+## Run 3: fixed Run loop, sink holds every delivery 400 ms and records it even if the relay is gone (SINK_DELAY)
+=== chaos report ===
+containers SIGKILLed: 8
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 59
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 20
+cron slots fired: 36   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4431,"distinct":4400,"duplicates":31,"bad_signatures":0,"malformed":0,"injected_failures":0}
+          events that needed more than one attempt (a relay was killed holding them): 32
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4368
+attempts 2 32
+latency median/p95/max 00:00:21.65 / 00:00:36.26 / 00:00:57.72   (bounded by the sink's delay and 2 relays x 16 slots, not by the relay's poll)
+
+## Run 4: ack batching (acker.go) and OUTBOX_CONCURRENCY 32 (2 relays x 32 slots), sink holds every delivery 400 ms (SINK_DELAY). One run.
+=== chaos report ===
+containers SIGKILLed: 8
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 22
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 20
+cron slots fired: 33   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4431,"distinct":4400,"duplicates":31,"bad_signatures":0,"malformed":0,"injected_failures":0}
+          events that needed more than one attempt (a relay was killed holding them): 32
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4368
+attempts 2 32
+latency median/p95/max 00:00:06.21 / 00:00:11.67 / 00:00:39.63   (bounded by the sink's 400 ms delay and 2 relays x 32 slots; run 3 had 16 slots per relay and single acks, so the two runs differ in two settings at once and this is not a measured relay speed-up)
+# 32 events needed a second attempt in both runs, for a structural reason: a killed relay dies holding exactly its in-flight slots (2 relays x 16 in run 3, 1 relay x 32 here: the second scheduler was killed after the backlog had drained).
+
+## Run 5: batched acks, OUTBOX_CONCURRENCY=16 (2 relays x 16 slots), sink holds every delivery 400 ms. Same code as run 4, run 3's slot count: separates the two settings that changed between runs 3 and 4.
+=== chaos report ===
+containers SIGKILLed: 8
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 39
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 20
+cron slots fired: 32   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4431,"distinct":4400,"duplicates":31,"bad_signatures":0,"malformed":0,"injected_failures":0}
+          events that needed more than one attempt (a relay was killed holding them): 32
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4368 / 2 32 (outbox table)
+latency median/p95/max 00:00:20.54 / 00:00:37.08 / 00:00:59.51   (run 3, 16 slots with single acks: 21.65 / 36.26 / 57.72)
+
+## Run 6: batched acks, OUTBOX_CONCURRENCY=32 again (repeat of run 4)
+=== chaos report ===
+containers SIGKILLed: 8
+jobs succeeded: 4000   dead/failed: 0   not finished: 0   recovered (attempts>1): 40
+workflows succeeded: 100 of 100   steps stuck (waiting/cancelled/other): 0   step runs recovered (attempts>1): 20
+cron slots fired: 31   duplicates: 0   gaps: 0
+webhooks: events owed (jobs that finished and opted in): 4400   delivered rows: 4400   missing at the sink: 0   unknown to the database: 0   dead-lettered: 0
+          sink: {"received":4430,"distinct":4400,"duplicates":30,"bad_signatures":0,"malformed":0,"injected_failures":0}
+          events that needed more than one attempt (a relay was killed holding them): 31
+PASS: nothing lost, no workflow stranded, nothing double-fired, every webhook event delivered
+exit 0
+attempts 1 4369 / 2 31 (outbox table)
+latency median/p95/max 00:00:06.42 / 00:00:12.14 / 00:00:39.76   (run 4: 6.21 / 11.67 / 39.63)
+# Reading runs 3 to 6: latency follows the slot count (16 slots: 21.7 s single acks, 20.5 s batched; 32 slots: 6.2 s and 6.4 s, both batched). Batching the acks does not move it: the sink's 400 ms hold and the number of slots bound the delivery rate, and ack batches here are mostly of 1. So the 3.4x drop between runs 3 and 4 came from doubling the slots (backlog drains faster than it grows), not from the acker.
