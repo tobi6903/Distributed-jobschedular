@@ -1,6 +1,6 @@
 # Production overrides. CI updates image.tag on every merge to main.
 image:
-  tag: "sha-8798eb8ca28b9a4baba7fe26d1bccedc6ad77d6e"
+  tag: "sha-311df3de07b2bcdfa902a51b6ae714ea55868b96"
 
 database:
   # Synced from your secret store (External Secrets Operator, Sealed Secrets, ...). The chart
